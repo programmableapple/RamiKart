@@ -1,6 +1,7 @@
 "use client"
 
-import { useToast } from "@/hooks/use-toast"
+// Must be the same module the pages import, or their messages never show
+import { useToast } from "@/components/ui/use-toast"
 import {
   Toast,
   ToastClose,

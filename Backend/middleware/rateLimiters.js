@@ -25,7 +25,17 @@ const loginIpLimiter = rateLimit({
   skipSuccessfulRequests: true,
 });
 
-const registerLimiter = rateLimit({ ...base, windowMs: 60 * MINUTE, limit: 20 });
+// 20 new accounts per hour per address. Rejected sign-ups don't count here,
+// so a taken email or a typo doesn't lock anyone out
+const registerLimiter = rateLimit({
+  ...base,
+  windowMs: 60 * MINUTE,
+  limit: 20,
+  skipFailedRequests: true,
+});
+
+// Stops one address from checking many emails to see which have accounts
+const registerAttemptLimiter = rateLimit({ ...base, windowMs: 15 * MINUTE, limit: 100 });
 
 // Runs after authentication, so it counts per user
 const passwordLimiter = rateLimit({
@@ -36,4 +46,10 @@ const passwordLimiter = rateLimit({
   keyGenerator: (req) => req.user.id,
 });
 
-module.exports = { loginLimiter, loginIpLimiter, registerLimiter, passwordLimiter };
+module.exports = {
+  loginLimiter,
+  loginIpLimiter,
+  registerLimiter,
+  registerAttemptLimiter,
+  passwordLimiter,
+};

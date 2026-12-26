@@ -7,13 +7,14 @@ const {
   loginLimiter,
   loginIpLimiter,
   registerLimiter,
+  registerAttemptLimiter,
   passwordLimiter,
 } = require("../middleware/rateLimiters");
 
 router.post("/login", loginIpLimiter, loginLimiter, authController.login);
 router.post("/logout", verifyToken, authController.logout);
 router.post("/refresh", authController.refreshToken);
-router.post('/register', registerLimiter, authController.register);
+router.post('/register', registerAttemptLimiter, registerLimiter, authController.register);
 router.post('/changepassword', verifyToken, passwordLimiter, authController.changePassword);
 router.get('/settings', verifyToken, authController.getSettings);
 router.patch('/settings', verifyToken, authController.updateSettings);
