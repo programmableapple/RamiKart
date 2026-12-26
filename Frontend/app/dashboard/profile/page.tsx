@@ -184,9 +184,9 @@ export default function ProfilePage() {
       return
     }
 
-    if (profileData.newPassword.length < 6) {
+    if (profileData.newPassword.length < 8) {
       toast.error("Password too short", {
-        description: "New password must be at least 6 characters.",
+        description: "New password must be at least 8 characters.",
       })
       return
     }

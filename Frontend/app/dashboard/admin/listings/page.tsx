@@ -3,6 +3,7 @@
 import { useEffect, useState, useRef } from "react"
 import { useRouter } from "next/navigation"
 import { useNetwork } from "@/lib/network-context"
+import { fetchAllPages } from "@/lib/fetch-all-pages"
 import { useAuth } from "@/lib/auth-context"
 import { useToast } from "@/components/ui/use-toast"
 import { Button } from "@/components/ui/button"
@@ -86,18 +87,12 @@ export default function AdminListingsPage() {
         const fetchListings = async () => {
             try {
                 setLoadingListings(true)
-                const response = await get("/api/listings/all")
-
-                if (response && Array.isArray((response as any).products)) {
-                    setListings((response as any).products)
-                } else if (Array.isArray(response)) {
-                    setListings(response)
-                } else {
-                    setListings([])
-                }
+                await fetchAllPages<any>(get, "/api/listings/all", (loaded) => {
+                    setListings(loaded)
+                    setLoadingListings(false)
+                })
             } catch (error) {
                 console.error("Error fetching all listings:", error)
-                setListings([])
             } finally {
                 setLoadingListings(false)
             }

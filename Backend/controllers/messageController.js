@@ -2,6 +2,7 @@ const Conversation = require("../models/Conversation");
 const Message = require("../models/Message");
 const User = require("../models/User");
 const logger = require("./logger");
+const { isId, cleanString, escapeRegex, getPaging } = require("../utils/validation");
 
 /**
  * GET /api/messages/conversations
@@ -14,23 +15,25 @@ exports.getConversations = async (req, res) => {
         const conversations = await Conversation.find({
             participants: userId,
         })
-            .populate("participants", "name userName avatar email")
+            .populate("participants", "name userName avatar")
             .sort({ lastMessageAt: -1 });
 
-        // Count unread messages per conversation
-        const conversationsWithUnread = await Promise.all(
-            conversations.map(async (conv) => {
-                const unreadCount = await Message.countDocuments({
-                    conversation: conv._id,
-                    sender: { $ne: userId },
+        // Count unread messages for all conversations in one query
+        const counts = await Message.aggregate([
+            {
+                $match: {
+                    conversation: { $in: conversations.map((conv) => conv._id) },
+                    sender: { $ne: req.user._id },
                     read: false,
-                });
-                return {
-                    ...conv.toObject(),
-                    unreadCount,
-                };
-            })
-        );
+                },
+            },
+            { $group: { _id: "$conversation", count: { $sum: 1 } } },
+        ]);
+        const unread = new Map(counts.map(({ _id, count }) => [String(_id), count]));
+        const conversationsWithUnread = conversations.map((conv) => ({
+            ...conv.toObject(),
+            unreadCount: unread.get(String(conv._id)) || 0,
+        }));
 
         res.json({ conversations: conversationsWithUnread });
     } catch (err) {
@@ -41,7 +44,8 @@ exports.getConversations = async (req, res) => {
 
 /**
  * GET /api/messages/conversations/:conversationId
- * Get all messages in a specific conversation.
+ * Get messages in a specific conversation, oldest first.
+ * Returns the newest 50; pass ?before=<messageId> to get the ones before it.
  */
 exports.getMessages = async (req, res) => {
     try {
@@ -58,11 +62,27 @@ exports.getMessages = async (req, res) => {
             return res.status(404).json({ message: "Conversation not found" });
         }
 
-        const messages = await Message.find({ conversation: conversationId })
-            .populate("sender", "name userName avatar")
-            .sort({ createdAt: 1 });
+        const { limit } = getPaging(req.query);
+        const filter = { conversation: conversationId };
 
-        res.json({ messages });
+        if (req.query.before !== undefined) {
+            const cursor = isId(req.query.before) &&
+                await Message.findOne({ _id: req.query.before, conversation: conversationId });
+            if (!cursor) return res.status(400).json({ message: "Invalid message id" });
+            filter.$or = [
+                { createdAt: { $lt: cursor.createdAt } },
+                { createdAt: cursor.createdAt, _id: { $lt: cursor._id } },
+            ];
+        }
+
+        // Ask for one extra to know whether older messages remain
+        const newestFirst = await Message.find(filter)
+            .populate("sender", "name userName avatar")
+            .sort({ createdAt: -1, _id: -1 })
+            .limit(limit + 1);
+        const hasMore = newestFirst.length > limit;
+
+        res.json({ messages: newestFirst.slice(0, limit).reverse(), hasMore });
     } catch (err) {
         logger.error("Get Messages Error: " + err.message);
         res.status(500).json({ message: "Server error" });
@@ -77,10 +97,10 @@ exports.getMessages = async (req, res) => {
 exports.createConversation = async (req, res) => {
     try {
         const userId = req.user.id;
-        const { participantId } = req.body;
+        const { participantId } = req.body || {};
 
-        if (!participantId) {
-            return res.status(400).json({ message: "participantId is required" });
+        if (!isId(participantId)) {
+            return res.status(400).json({ message: "A valid participantId is required" });
         }
 
         if (participantId === userId) {
@@ -96,7 +116,7 @@ exports.createConversation = async (req, res) => {
         // Check if conversation already exists between these two users
         let conversation = await Conversation.findOne({
             participants: { $all: [userId, participantId], $size: 2 },
-        }).populate("participants", "name userName avatar email");
+        }).populate("participants", "name userName avatar");
 
         if (conversation) {
             return res.json({ conversation, existing: true });
@@ -108,7 +128,7 @@ exports.createConversation = async (req, res) => {
         });
 
         conversation = await Conversation.findById(conversation._id)
-            .populate("participants", "name userName avatar email");
+            .populate("participants", "name userName avatar");
 
         logger.info(`║ ✅ New conversation created between ${userId} and ${participantId}`);
         res.status(201).json({ conversation, existing: false });
@@ -161,21 +181,24 @@ exports.markAsRead = async (req, res) => {
 exports.searchUsers = async (req, res) => {
     try {
         const userId = req.user.id;
-        const { q } = req.query;
+        const q = cleanString(req.query.q);
 
-        if (!q || q.trim().length < 2) {
+        if (q.length < 2 || q.length > 254) {
             return res.json({ users: [] });
         }
 
+        // Escaped, so the text is matched as typed and not as a pattern
+        const pattern = { $regex: escapeRegex(q), $options: "i" };
         const users = await User.find({
             _id: { $ne: userId },
             $or: [
-                { name: { $regex: q, $options: "i" } },
-                { userName: { $regex: q, $options: "i" } },
-                { email: { $regex: q, $options: "i" } },
+                { name: pattern },
+                { userName: pattern },
+                // An email only matches when typed in full
+                { email: q.toLowerCase() },
             ],
         })
-            .select("name userName avatar email")
+            .select("name userName avatar")
             .limit(10);
 
         res.json({ users });

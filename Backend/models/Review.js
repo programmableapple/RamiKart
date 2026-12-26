@@ -7,4 +7,7 @@ const ReviewSchema = new mongoose.Schema({
   comment: { type: String },
 }, { timestamps: true });
 
+// One review per user per product
+ReviewSchema.index({ user: 1, product: 1 }, { unique: true });
+
 module.exports = mongoose.model('Review', ReviewSchema);

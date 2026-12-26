@@ -2,6 +2,60 @@ const Product = require("../models/Product");
 const Order = require("../models/Order");
 const Review = require("../models/Review");
 const logger = require("./logger");
+const { cleanString, getPaging } = require("../utils/validation");
+
+// Emails are only shown to admins
+const PUBLIC_SELLER = "name userName";
+
+const isOwnerOrAdmin = (user, sellerId) =>
+  Boolean(user) && (sellerId.toString() === user.id || user.role === "admin");
+
+/**
+ * Check and convert the listing fields that were sent.
+ * Form uploads send everything as text, so numbers are converted here.
+ * Fields that were not sent are left out of `values`.
+ */
+const parseListing = (body = {}) => {
+  const values = {};
+  const fail = (error) => ({ error });
+
+  if (body.title !== undefined) {
+    values.title = cleanString(body.title);
+    if (!values.title || values.title.length > 200) return fail("Title must be 1-200 characters");
+  }
+  if (body.description !== undefined) {
+    values.description = cleanString(body.description);
+    if (values.description.length > 5000) return fail("Description is too long");
+  }
+  if (body.category !== undefined) {
+    values.category = cleanString(body.category);
+    if (!values.category || values.category.length > 100) return fail("Category is required");
+  }
+  if (body.price !== undefined) {
+    const price = body.price === "" ? NaN : Math.round(Number(body.price) * 100) / 100;
+    if (!(price >= 0.01 && price <= 1000000)) return fail("Price must be between 0.01 and 1,000,000");
+    values.price = price;
+  }
+  if (body.stock !== undefined) {
+    const stock = body.stock === "" ? NaN : Number(body.stock);
+    if (!Number.isInteger(stock) || stock < 0 || stock > 1000000) {
+      return fail("Stock must be a whole number, 0 or more");
+    }
+    values.stock = stock;
+  }
+  if (body.tags !== undefined) {
+    values.tags = [].concat(body.tags).map(cleanString).filter(Boolean);
+    if (values.tags.length > 30 || values.tags.some((tag) => tag.length > 50)) {
+      return fail("Use up to 30 tags of 50 characters each");
+    }
+  }
+  if (body.active !== undefined) {
+    values.active = body.active === "true" || body.active === true;
+  }
+  return { values };
+};
+
+const uploadedUrls = (req) => (req.files || []).map((file) => `/uploads/${file.filename}`);
 
 /**
  * POST /api/listings
@@ -9,32 +63,20 @@ const logger = require("./logger");
  * The authenticated user's id (req.user.id) is set as the seller.
  */
 exports.createListing = async (req, res) => {
-  const { title, description, price, stock, category, tags, active } = req.body;
-  const seller = req.user.id;
-  const sellerName = req.user.name;
-  try {
-    // Build the images array from req.files.
-    let imageUrls = [];
-    if (req.files && req.files.length > 0) {
-      // Map each file to a relative URL.
-      // For example: /uploads/filename.ext
-      imageUrls = req.files.map(file => `/uploads/${file.filename}`);
-    }
+  const { values, error } = parseListing(req.body);
+  if (error) return res.status(400).json({ message: error });
+  if (!values.title || !values.category || values.price === undefined) {
+    return res.status(400).json({ message: "Title, category and price are required" });
+  }
 
-    const newProduct = new Product({
-      title,
-      description,
-      images: imageUrls,
-      price,
-      stock,
-      category,
-      seller,
-      tags,
-      active: active === 'true' || active === true
+  try {
+    const newProduct = await Product.create({
+      ...values,
+      images: uploadedUrls(req),
+      seller: req.user.id,
     });
 
-    await newProduct.save();
-    logger.success(`Product listing created by seller ${sellerName}`);
+    logger.success(`Product listing created by seller ${req.user.name}`);
     logger.info(`║ Product ID: ${newProduct._id}`);
     return res.status(201).json({ message: "Listing created successfully", product: newProduct });
   } catch (err) {
@@ -44,13 +86,17 @@ exports.createListing = async (req, res) => {
 };
 
 /**
- * GET /api/listings
- * Retrieve all active product listings.
+ * GET /api/listings?page=1&limit=50
+ * Retrieve active product listings, newest first (at most 100 per page).
  */
 exports.getListings = async (req, res) => {
   try {
+    const { limit, skip } = getPaging(req.query);
     const products = await Product.find({ active: true })
-      .populate("seller", "name userName email");
+      .sort({ createdAt: -1, _id: -1 })
+      .skip(skip)
+      .limit(limit)
+      .populate("seller", PUBLIC_SELLER);
     return res.json(products);
   } catch (err) {
     logger.error("Error retrieving listings: " + err.message);
@@ -61,15 +107,15 @@ exports.getListings = async (req, res) => {
 /**
  * GET /api/listings/:id
  * Retrieve a single product listing by its id.
+ * Hidden listings are only visible to their seller and admins.
  */
 exports.getListingById = async (req, res) => {
-  const { id } = req.params;
-
   try {
-    const product = await Product.findById(id)
-      .populate("seller", "name userName email");
+    const product = await Product.findById(req.params.id).populate("seller", PUBLIC_SELLER);
 
-    if (!product) return res.status(404).json({ message: "Listing not found" });
+    const visible = product &&
+      (product.active || (product.seller && isOwnerOrAdmin(req.user, product.seller._id)));
+    if (!visible) return res.status(404).json({ message: "Listing not found" });
 
     return res.json(product);
   } catch (err) {
@@ -81,92 +127,39 @@ exports.getListingById = async (req, res) => {
 /**
  * PATCH /api/listings/:id
  * Update a product listing.
- * Only the seller who created the listing is allowed to update it.
+ * Only the seller who created the listing (or an admin) is allowed to update it.
+ *
+ * Images: `keepImages` lists the current images to keep, and uploaded files are added.
+ * If neither is sent, the images stay as they are.
  */
 exports.updateListing = async (req, res) => {
   const { id } = req.params;
   const userId = req.user.id;
 
+  const { values, error } = parseListing(req.body);
+  if (error) return res.status(400).json({ message: error });
+
   try {
-    // Look for the product listing.
     const product = await Product.findById(id);
     if (!product) {
       logger.warning(`Attempt to update non-existent listing ${id} by user ${userId}`);
       return res.status(404).json({ message: "Listing not found" });
     }
 
-    // Ensure the requesting user is the seller (admins can bypass).
-    if (product.seller.toString() !== userId && req.user.role !== 'admin') {
+    if (!isOwnerOrAdmin(req.user, product.seller)) {
       logger.warning(`User ${userId} attempted to update listing ${id} which they do not own`);
       return res.status(403).json({ message: "Not authorized to update this listing" });
     }
 
-    // Extract fields from request body
-    const {
-      title,
-      description,
-      price,
-      stock,
-      category,
-      tags,
-      active,
-      keepImages // This will be sent as an array of strings (URLs) of images to keeping
-    } = req.body;
+    product.set(values);
 
-    // Handle images
-    // 1. Start with images the user wants to keep
-    let finalImages = [];
-
-    // req.body.keepImages might be a single string if only one image is kept, or an array, or undefined
-    if (keepImages) {
-      if (Array.isArray(keepImages)) {
-        finalImages = keepImages;
-      } else {
-        finalImages = [keepImages];
-      }
+    const keepImages = req.body?.keepImages;
+    const newImages = uploadedUrls(req);
+    if (keepImages !== undefined || newImages.length > 0) {
+      const keep = [].concat(keepImages ?? []);
+      // Only images already on this listing can be kept
+      product.images = [...product.images.filter((image) => keep.includes(image)), ...newImages];
     }
-
-    // 2. Add new uploaded images
-    if (req.files && req.files.length > 0) {
-      const newImageUrls = req.files.map(file => `/uploads/${file.filename}`);
-      finalImages = [...finalImages, ...newImageUrls];
-    }
-
-    // Update fields
-    if (title) product.title = title;
-    if (description) product.description = description;
-    if (price) product.price = price;
-    if (stock) product.stock = stock;
-    if (category) product.category = category;
-    if (tags) product.tags = tags; // Assuming tags is sent as array or handled by frontend to be array
-
-    // Handle active status which comes as string "true"/"false" in form-data
-    if (active !== undefined) {
-      product.active = active === 'true' || active === true;
-    }
-
-    // Update images array
-    // If no images were sent (neither keepImages nor new files) and it was a multipart request, 
-    // it implies clearing images or frontend didn't send them. 
-    // However, usually we want to update images only if changes are explicitly made. 
-    // But since frontend logic sends 'keepImages', we trust the constructed array.
-    // If keepImages is undefined and req.files is empty, we might accidentally wipe all images if we just set it.
-    // So let's be careful: if both are missing, we might assume no change to images intended?
-    // OR we assume the frontend ALWAYS sends the full state of images.
-    // Based on the frontend code provided:
-    // "existingImages.forEach(img => submitData.append("keepImages", img));"
-    // "images.forEach((image) => { submitData.append("images", image) })"
-    // So the frontend sends the complete desired state.
-    // Thus, finalImages is indeed the new state.
-
-    // However, if the request didn't include keepImages AND didn't include files, it might mean "delete all images"
-    // OR it might be a partial update (if we weren't using multipart).
-    // Given we added upload.array(), this is likely always multipart for this route now.
-
-    // To be safe against unintentional clears if frontend logic is partial:
-    // (But frontend seems to send everything).
-    product.images = finalImages;
-
 
     await product.save();
     logger.success(`Product listing ${id} updated by user ${userId}`);
@@ -180,23 +173,24 @@ exports.updateListing = async (req, res) => {
 /**
  * POST /api/listings/:productId/reviews
  * Submit a review for a product listing.
- * Only allowed if the user (buyer) has an order with status "delivered" 
+ * Only allowed if the user (buyer) has an order with status "delivered"
  * that includes the specified product.
  */
 exports.submitReview = async (req, res) => {
   const { productId } = req.params;
-  const { rating, comment } = req.body;
+  const { rating } = req.body || {};
+  const comment = cleanString(req.body?.comment);
   const userId = req.user.id;
+
+  if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+    return res.status(400).json({ message: "Rating must be a whole number between 1 and 5" });
+  }
+  if (comment.length > 2000) return res.status(400).json({ message: "Comment is too long" });
 
   try {
     // Ensure the product exists.
     const product = await Product.findById(productId);
     if (!product) return res.status(404).json({ message: "Product not found" });
-
-    // Validate rating.
-    if (rating < 1 || rating > 5) {
-      return res.status(400).json({ message: "Rating must be between 1 and 5" });
-    }
 
     // Check if the user has at least one delivered order that includes this product.
     const order = await Order.findOne({
@@ -210,23 +204,19 @@ exports.submitReview = async (req, res) => {
       });
     }
 
-    // Optionally, prevent duplicate reviews by the same user on the same product.
     const existingReview = await Review.findOne({ user: userId, product: productId });
     if (existingReview) {
       return res.status(400).json({ message: "You have already reviewed this product" });
     }
 
-    const review = new Review({
-      user: userId,
-      product: productId,
-      rating,
-      comment
-    });
-    await review.save();
+    const review = await Review.create({ user: userId, product: productId, rating, comment });
 
     logger.success(`Review submitted for product ${productId} by user ${userId}`);
     return res.status(201).json({ message: "Review submitted successfully", review });
   } catch (err) {
+    if (err.code === 11000) {
+      return res.status(400).json({ message: "You have already reviewed this product" });
+    }
     logger.error("Error submitting review: " + err.message);
     return res.status(500).json({ message: "Internal server error" });
   }
@@ -238,15 +228,10 @@ exports.submitReview = async (req, res) => {
  * Get all listings created by the authenticated user (seller).
  */
 exports.getMyListings = async (req, res) => {
-  const userId = req.user.id;
-
   try {
-    const listings = await Product.find({ seller: userId })
-      .populate("seller", "name userName email");
+    const listings = await Product.find({ seller: req.user.id })
+      .populate("seller", PUBLIC_SELLER);
 
-    // Return listings directly with relative paths
-    // The frontend should check for relative paths and use the proxy or base URL
-    // Since images are stored as /uploads/filename, they are already relative
     return res.status(200).json(listings);
   } catch (err) {
     logger.error(`Error retrieving user's own listings: ${err.message}`);
@@ -257,11 +242,10 @@ exports.getMyListings = async (req, res) => {
 /**
  * DELETE /api/listings/:id
  * Delete a product listing.
- * Only the seller who created the listing is allowed to delete it.
+ * Only the seller who created the listing (or an admin) is allowed to delete it.
  */
 exports.deleteListing = async (req, res) => {
   const { id } = req.params;
-  const userId = req.user.id;
 
   try {
     const product = await Product.findById(id);
@@ -269,13 +253,12 @@ exports.deleteListing = async (req, res) => {
       return res.status(404).json({ message: "Listing not found" });
     }
 
-    // Admins can delete any listing
-    if (product.seller.toString() !== userId && req.user.role !== 'admin') {
+    if (!isOwnerOrAdmin(req.user, product.seller)) {
       return res.status(403).json({ message: "Not authorized to delete this listing" });
     }
 
     await Product.findByIdAndDelete(id);
-    logger.success(`Product listing ${id} deleted by user ${userId}`);
+    logger.success(`Product listing ${id} deleted by user ${req.user.id}`);
     return res.status(200).json({ message: "Listing deleted successfully" });
   } catch (err) {
     logger.error("Error deleting listing: " + err.message);
@@ -284,14 +267,17 @@ exports.deleteListing = async (req, res) => {
 };
 
 /**
- * GET /api/listings/all
- * Admin-only: Retrieve ALL product listings (active and inactive) from all users.
+ * GET /api/listings/all?page=1&limit=50
+ * Admin-only: Retrieve product listings (active and inactive) from all users.
  */
 exports.getAllListings = async (req, res) => {
   try {
+    const { limit, skip } = getPaging(req.query);
     const products = await Product.find({})
-      .populate("seller", "name userName email")
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1, _id: -1 })
+      .skip(skip)
+      .limit(limit)
+      .populate("seller", "name userName email");
     return res.json(products);
   } catch (err) {
     logger.error("Error retrieving all listings (admin): " + err.message);

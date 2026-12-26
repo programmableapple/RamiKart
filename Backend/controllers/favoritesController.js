@@ -1,4 +1,5 @@
 const User = require("../models/User");
+const Product = require("../models/Product");
 const logger = require("./logger");
 
 /**
@@ -10,7 +11,9 @@ exports.getFavorites = async (req, res) => {
         const user = await User.findById(req.user.id)
             .populate({
                 path: 'favorites',
-                populate: { path: 'seller', select: 'name userName email' }
+                // Leave out listings that have since been hidden
+                match: { $or: [{ active: true }, { seller: req.user._id }] },
+                populate: { path: 'seller', select: 'name userName' }
             });
         if (!user) return res.status(404).json({ message: "User not found" });
 
@@ -36,6 +39,9 @@ exports.toggleFavorite = async (req, res) => {
         const index = user.favorites.indexOf(productId);
         let action;
         if (index === -1) {
+            if (!(await Product.exists({ _id: productId, active: true }))) {
+                return res.status(404).json({ message: "Listing not found" });
+            }
             user.favorites.push(productId);
             action = "added";
         } else {

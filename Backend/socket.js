@@ -1,8 +1,11 @@
 const { Server } = require("socket.io");
-const jwt = require("jsonwebtoken");
 const Conversation = require("./models/Conversation");
 const Message = require("./models/Message");
 const logger = require("./controllers/logger");
+const { verifyAccessToken } = require("./utils/tokens");
+const { isId, cleanString } = require("./utils/validation");
+
+const MAX_MESSAGE_LENGTH = 5000;
 
 // Map to track online users: userId -> Set of socketIds (multiple tabs/devices)
 const onlineUsers = new Map();
@@ -22,15 +25,16 @@ function initializeSocket(httpServer, allowedOrigins) {
     });
 
     // Authenticate socket connections using JWT
-    io.use((socket, next) => {
+    io.use(async (socket, next) => {
         const token = socket.handshake.auth.token;
         if (!token) {
             return next(new Error("Authentication token required"));
         }
 
         try {
-            const decoded = jwt.verify(token, process.env.ACCESS_TOKEN_SECRET);
+            const decoded = await verifyAccessToken(token);
             socket.userId = decoded.id;
+            socket.sessionId = decoded.sid;
             next();
         } catch (err) {
             return next(new Error("Invalid token"));
@@ -56,17 +60,24 @@ function initializeSocket(httpServer, allowedOrigins) {
 
         // Join the user to their own room for targeted messages
         socket.join(userId);
+        // Lets logout close the connections of that login
+        socket.join(`session:${socket.sessionId}`);
 
         /**
          * Handle sending a message
          * Payload: { conversationId, content }
          */
-        socket.on("sendMessage", async (data, callback) => {
+        socket.on("sendMessage", async (data, ack) => {
+            const callback = typeof ack === "function" ? ack : undefined;
             try {
-                const { conversationId, content } = data;
+                const { conversationId } = data;
+                const content = cleanString(data.content);
 
-                if (!conversationId || !content || !content.trim()) {
+                if (!isId(conversationId) || !content) {
                     return callback?.({ error: "conversationId and content are required" });
+                }
+                if (content.length > MAX_MESSAGE_LENGTH) {
+                    return callback?.({ error: "Message is too long" });
                 }
 
                 // Verify user is part of the conversation
@@ -83,11 +94,11 @@ function initializeSocket(httpServer, allowedOrigins) {
                 const message = await Message.create({
                     conversation: conversationId,
                     sender: userId,
-                    content: content.trim(),
+                    content,
                 });
 
                 // Update conversation's last message info
-                conversation.lastMessage = content.trim();
+                conversation.lastMessage = content;
                 conversation.lastMessageAt = new Date();
                 await conversation.save();
 
@@ -126,7 +137,9 @@ function initializeSocket(httpServer, allowedOrigins) {
          */
         socket.on("typing", async (data) => {
             try {
-                const { conversationId, isTyping } = data;
+                const { conversationId } = data;
+                const isTyping = data.isTyping === true;
+                if (!isId(conversationId)) return;
 
                 const conversation = await Conversation.findOne({
                     _id: conversationId,
@@ -158,6 +171,14 @@ function initializeSocket(httpServer, allowedOrigins) {
         socket.on("markRead", async (data) => {
             try {
                 const { conversationId } = data;
+                if (!isId(conversationId)) return;
+
+                // Verify user is part of the conversation
+                const conversation = await Conversation.findOne({
+                    _id: conversationId,
+                    participants: userId,
+                });
+                if (!conversation) return;
 
                 await Message.updateMany(
                     {
@@ -169,19 +190,16 @@ function initializeSocket(httpServer, allowedOrigins) {
                 );
 
                 // Notify the other user that their messages were read
-                const conversation = await Conversation.findById(conversationId);
-                if (conversation) {
-                    const otherParticipants = conversation.participants.filter(
-                        (p) => p.toString() !== userId
-                    );
+                const otherParticipants = conversation.participants.filter(
+                    (p) => p.toString() !== userId
+                );
 
-                    otherParticipants.forEach((participantId) => {
-                        io.to(participantId.toString()).emit("messagesRead", {
-                            conversationId,
-                            readBy: userId,
-                        });
+                otherParticipants.forEach((participantId) => {
+                    io.to(participantId.toString()).emit("messagesRead", {
+                        conversationId,
+                        readBy: userId,
                     });
-                }
+                });
             } catch (err) {
                 logger.error("Socket markRead Error: " + err.message);
             }

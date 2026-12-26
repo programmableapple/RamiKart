@@ -75,6 +75,8 @@ export default function MessagesPage() {
   const [searchQuery, setSearchQuery] = useState("")
   const [isLoadingConversations, setIsLoadingConversations] = useState(true)
   const [isLoadingMessages, setIsLoadingMessages] = useState(false)
+  const [hasOlder, setHasOlder] = useState(false)
+  const [isLoadingOlder, setIsLoadingOlder] = useState(false)
   const [isSending, setIsSending] = useState(false)
   const [typingUsers, setTypingUsers] = useState<Record<string, boolean>>({})
 
@@ -113,10 +115,11 @@ export default function MessagesPage() {
     async (conversationId: string) => {
       setIsLoadingMessages(true)
       try {
-        const data = await get<{ messages: Message[] }>(
+        const data = await get<{ messages: Message[]; hasMore: boolean }>(
           `/api/messages/conversations/${conversationId}`
         )
         setMessages(data.messages)
+        setHasOlder(data.hasMore)
         scrollToBottom()
       } catch {
         // Error handled by network context
@@ -126,6 +129,30 @@ export default function MessagesPage() {
     },
     [get, scrollToBottom]
   )
+
+  // Add the messages before the oldest one shown
+  const loadOlderMessages = async () => {
+    if (!activeConversation || !messages.length || isLoadingOlder) return
+    const conversationId = activeConversation._id
+    setIsLoadingOlder(true)
+    try {
+      const data = await get<{ messages: Message[]; hasMore: boolean }>(
+        `/api/messages/conversations/${conversationId}?before=${messages[0]._id}`
+      )
+      // Ignore the answer if another conversation was opened meanwhile
+      setMessages((prev) =>
+        prev[0]?._id === messages[0]._id ? [...data.messages, ...prev] : prev
+      )
+      setActiveConversation((current) => {
+        if (current?._id === conversationId) setHasOlder(data.hasMore)
+        return current
+      })
+    } catch {
+      // Error handled by network context
+    } finally {
+      setIsLoadingOlder(false)
+    }
+  }
 
   // Load conversations on mount
   useEffect(() => {
@@ -348,6 +375,7 @@ export default function MessagesPage() {
         setConversations((prev) => [{ ...data.conversation, unreadCount: 0 }, ...prev])
         setActiveConversation({ ...data.conversation, unreadCount: 0 })
         setMessages([])
+        setHasOlder(false)
       }
     } catch {
       // Error handled by network context
@@ -437,7 +465,7 @@ export default function MessagesPage() {
                       <div className="relative">
                         <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-500" />
                         <Input
-                          placeholder="Search by name, username, or email..."
+                          placeholder="Search by name, username, or full email..."
                           className="pl-9"
                           value={userSearchQuery}
                           onChange={(e) => setUserSearchQuery(e.target.value)}
@@ -668,6 +696,13 @@ export default function MessagesPage() {
                     </div>
                   ) : (
                     <div className="space-y-4">
+                      {hasOlder && (
+                        <div className="flex justify-center">
+                          <Button variant="outline" size="sm" onClick={loadOlderMessages} disabled={isLoadingOlder}>
+                            {isLoadingOlder ? "Loading..." : "Load older messages"}
+                          </Button>
+                        </div>
+                      )}
                       {messages.map((message) => {
                         const isCurrentUser = message.sender._id === currentUserId
                         return (

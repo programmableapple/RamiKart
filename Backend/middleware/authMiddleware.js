@@ -1,24 +1,35 @@
-const jwt = require("jsonwebtoken");
 const User = require("../models/User");
+const { verifyAccessToken } = require("../utils/tokens");
+
+const authenticate = async (req) => {
+  const token = req.headers["authorization"]?.split(" ")[1];
+  if (!token) return false;
+  const decoded = await verifyAccessToken(token);
+  const user = await User.findById(decoded.id).select("-password");
+  if (!user) return false;
+  req.user = user;
+  req.sessionId = decoded.sid;
+  return true;
+};
 
 const verifyToken = async (req, res, next) => {
-  const authHeader = req.headers["authorization"];
-  const token = authHeader && authHeader.split(" ")[1];
-
-  if (!token) return res.status(401).json({ message: "Access token required" });
-
   try {
-    const decoded = jwt.verify(token, process.env.ACCESS_TOKEN_SECRET);
-    const user = await User.findById(decoded.id).select("-passwordHash");
-
-    if (!user) return res.status(403).json({ message: "Invalid token" });
-
-    req.user = user;
-    next();
+    if (await authenticate(req)) return next();
+    return res.status(401).json({ message: "Access token required" });
   } catch (err) {
-    console.error("Auth Middleware Error:", err.message);
-    return res.status(401).json({ message: "Token is not valid", error: err.message });
+    return res.status(401).json({ message: "Token is not valid" });
   }
 };
 
+/** For public routes that show more to a signed-in user: never rejects. */
+const optionalAuth = async (req, res, next) => {
+  try {
+    await authenticate(req);
+  } catch (err) {
+    // treat an invalid token as a visitor
+  }
+  next();
+};
+
 module.exports = verifyToken;
+module.exports.optionalAuth = optionalAuth;

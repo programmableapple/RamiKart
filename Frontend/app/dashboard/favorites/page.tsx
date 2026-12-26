@@ -629,7 +629,7 @@ export default function FavoritesPage() {
                     </Avatar>
                     <div>
                       <p className="font-medium text-gray-900 dark:text-white">{selectedProduct.seller.name}</p>
-                      <p className="text-xs text-gray-500">{selectedProduct.seller.email}</p>
+                      <p className="text-xs text-gray-500">@{selectedProduct.seller.userName}</p>
                     </div>
                   </div>
                 </div>

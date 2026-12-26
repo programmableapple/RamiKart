@@ -30,7 +30,8 @@ export function SocketProvider({ children }: { children: React.ReactNode }) {
         const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000"
 
         const newSocket = io(apiUrl, {
-            auth: { token },
+            // Read on every connect, so a reconnect uses the refreshed token
+            auth: (cb) => cb({ token: localStorage.getItem("accessToken") }),
             transports: ["websocket", "polling"],
         })
 

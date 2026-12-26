@@ -2,6 +2,7 @@ const express = require("express");
 const router = express.Router();
 const messageController = require("../controllers/messageController");
 const verifyToken = require("../middleware/authMiddleware");
+const { validateId } = require("../utils/validation");
 
 // Get all conversations for the logged-in user
 router.get("/conversations", verifyToken, messageController.getConversations);
@@ -10,10 +11,10 @@ router.get("/conversations", verifyToken, messageController.getConversations);
 router.post("/conversations", verifyToken, messageController.createConversation);
 
 // Get messages in a specific conversation
-router.get("/conversations/:conversationId", verifyToken, messageController.getMessages);
+router.get("/conversations/:conversationId", validateId("conversationId"), verifyToken, messageController.getMessages);
 
 // Mark messages as read in a conversation
-router.patch("/conversations/:conversationId/read", verifyToken, messageController.markAsRead);
+router.patch("/conversations/:conversationId/read", validateId("conversationId"), verifyToken, messageController.markAsRead);
 
 // Search users to start a new conversation with
 router.get("/users/search", verifyToken, messageController.searchUsers);

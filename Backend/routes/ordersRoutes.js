@@ -2,13 +2,15 @@
 const express = require('express');
 const router = express.Router();
 const orderController = require('../controllers/ordersController');
-const verifyToken = require('../middleware/authMiddleware'); // Fixed import
-// const verifyToken = require('../middleware/ordersMiddleware').verifyToken;
-const isAdmin = require('../middleware/ordersMiddleware').isAdmin;
-const verifyOrderAccess = require('../middleware/ordersMiddleware').verifyOrderAccess;
-const validateOrderData = require('../middleware/ordersMiddleware').validateOrderData;
-const validateOrderStatusUpdate = require('../middleware/ordersMiddleware').validateOrderStatusUpdate;
-const canCancelOrder = require('../middleware/ordersMiddleware').canCancelOrder;
+const verifyToken = require('../middleware/authMiddleware');
+const isAdmin = require('../middleware/adminMiddleware');
+const {
+  verifyOrderAccess,
+  validateOrderData,
+  validateOrderStatusUpdate,
+  canCancelOrder
+} = require('../middleware/ordersMiddleware');
+const { validateId } = require('../utils/validation');
 
 // Create a new order
 router.post('/', verifyToken, validateOrderData, orderController.createOrder);
@@ -17,18 +19,16 @@ router.post('/', verifyToken, validateOrderData, orderController.createOrder);
 router.get('/user', verifyToken, orderController.getUserOrders);
 
 // Get a specific order
-router.get('/:id', verifyToken, verifyOrderAccess, orderController.getOrderById);
+router.get('/:id', validateId('id'), verifyToken, verifyOrderAccess, orderController.getOrderById);
 
 // Update order status (admin only)
-router.patch('/:id/status', verifyToken, verifyOrderAccess, isAdmin, validateOrderStatusUpdate, orderController.updateOrderStatus);
+router.patch('/:id/status', validateId('id'), verifyToken, isAdmin, verifyOrderAccess, validateOrderStatusUpdate, orderController.updateOrderStatus);
 
 // Cancel order
-router.patch('/:id/cancel', verifyToken, verifyOrderAccess, canCancelOrder, orderController.cancelOrder);
+router.patch('/:id/cancel', validateId('id'), verifyToken, verifyOrderAccess, canCancelOrder, orderController.cancelOrder);
+router.post('/:id/cancel', validateId('id'), verifyToken, verifyOrderAccess, canCancelOrder, orderController.cancelOrder);
 
 // Delete order
-router.delete('/:id', verifyToken, verifyOrderAccess, orderController.deleteOrder);
-
-// Cancel an order
-router.post('/:id/cancel', verifyToken, verifyOrderAccess, canCancelOrder, orderController.cancelOrder);
+router.delete('/:id', validateId('id'), verifyToken, verifyOrderAccess, orderController.deleteOrder);
 
 module.exports = router;

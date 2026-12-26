@@ -2,6 +2,7 @@
 
 import { useEffect, useState, useRef } from "react"
 import { useNetwork } from "@/lib/network-context"
+import { fetchAllPages } from "@/lib/fetch-all-pages"
 import { useAuth } from "@/lib/auth-context"
 import { useToast } from "@/components/ui/use-toast"
 import { DashboardHeader } from "@/components/dashboard/dashboard-header"
@@ -38,7 +39,6 @@ interface Seller {
   _id: string
   name: string
   userName: string
-  email: string
 }
 
 interface Product {
@@ -89,21 +89,13 @@ export default function MarketHubPage() {
     const fetchProducts = async () => {
       try {
         setLoadingProducts(true)
-        const response = await get<Product[]>("/api/listings")
-        console.log("MarketHub API Response:", response)
-
-        if (response && Array.isArray(response)) {
-          console.log("Setting products:", response.length)
-          setProducts(response)
-          setFilteredProducts(response)
-        } else {
-          console.error("Unexpected API response format:", response)
-          setProducts([])
-        }
+        // Shows the first page right away, then adds the rest
+        await fetchAllPages<Product>(get, "/api/listings", (loaded) => {
+          setProducts(loaded)
+          setLoadingProducts(false)
+        })
       } catch (error) {
         console.error("Error fetching products:", error)
-        setProducts([])
-        setFilteredProducts([])
         toast({
           title: "Error",
           description: "Failed to load products. Please try again.",
@@ -747,7 +739,7 @@ export default function MarketHubPage() {
                     </Avatar>
                     <div>
                       <p className="font-medium text-gray-900 dark:text-white">{selectedProduct.seller.name}</p>
-                      <p className="text-xs text-gray-500">{selectedProduct.seller.email}</p>
+                      <p className="text-xs text-gray-500">@{selectedProduct.seller.userName}</p>
                     </div>
                   </div>
                 </div>

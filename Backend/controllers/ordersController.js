@@ -1,214 +1,151 @@
 // orderController.js
-const Product = require('../models/Product'); // adjust path if needed
-const Order = require('../models/Order'); // adjust path if needed
+const Product = require('../models/Product');
+const Order = require('../models/Order');
 const logger = require("./logger");
 
+const serverError = (res, action, error) => {
+  logger.error(`Error ${action}: ${error.message}`);
+  return res.status(500).json({ success: false, message: 'Server Error' });
+};
+
+/** Put the items of an order back in stock. */
+const restoreStock = async (items) => {
+  for (const item of items) {
+    await Product.updateOne({ _id: item.product }, { $inc: { stock: item.quantity } });
+  }
+};
+
 exports.createOrder = async (req, res) => {
+  // Cleaned by validateOrderData
+  const { items, paymentMethod, shippingAddress } = req.orderData;
+  const reserved = [];
+
   try {
-    // Ensure user is logged in
-    const buyer = req.user?.id;
-    if (!buyer) {
-      return res.status(401).json({ success: false, message: 'Unauthorized. Please log in.' });
-    }
-
-    const { items, paymentInfo, shippingAddress } = req.body;
-
-    if (!items || !Array.isArray(items) || items.length === 0) {
-      return res.status(400).json({ success: false, message: 'Order must contain at least one item.' });
-    }
-
-    let totalCalculated = 0;
-    const processedItems = [];
-
-    // Use a simplified approach: process items sequentially
-    // In a real app, we might want a transaction, but for this local setup, strictly sequential is fine.
-    for (const item of items) {
-      const { product: productId, quantity } = item;
-
-      // Validate quantity
-      if (!quantity || quantity <= 0) {
-        return res.status(400).json({ success: false, message: 'Invalid quantity for a product.' });
-      }
-
+    for (const { product: productId, quantity } of items) {
       // Atomically check stock and decrement
       // This ensures that if multiple users try to buy the last item, only one succeeds.
       const product = await Product.findOneAndUpdate(
-        { _id: productId, stock: { $gte: quantity }, active: true },
+        { _id: productId, stock: { $gte: quantity }, active: true, price: { $gt: 0 } },
         { $inc: { stock: -quantity } },
-        { new: true }
+        { returnDocument: 'after' }
       );
 
       if (!product) {
+        await restoreStock(reserved);
         return res.status(400).json({
           success: false,
           message: `Product with ID ${productId} is out of stock or requested quantity is unavailable.`
         });
       }
 
-      // Calculate total
-      const itemTotal = product.price * quantity;
-      totalCalculated += itemTotal;
-
-      processedItems.push({
-        product: product._id,
-        quantity,
-        priceAtPurchase: product.price
-      });
+      reserved.push({ product: product._id, quantity, priceAtPurchase: product.price });
     }
 
-    // Create order
-    const newOrder = new Order({
-      buyer,
-      items: processedItems,
-      total: totalCalculated,
-      paymentInfo,
+    const total = reserved.reduce((sum, item) => sum + item.priceAtPurchase * item.quantity, 0);
+
+    const order = await Order.create({
+      buyer: req.user.id,
+      items: reserved,
+      total: Math.round(total * 100) / 100,
+      // The buyer picks the method, never the payment status
+      paymentInfo: { method: paymentMethod, status: 'pending' },
       shippingAddress
     });
 
-    const savedOrder = await newOrder.save();
-
-    res.status(201).json({
-      success: true,
-      message: 'Order placed successfully',
-      order: savedOrder
-    });
+    res.status(201).json({ success: true, message: 'Order placed successfully', order });
   } catch (error) {
-    logger.error('Error creating order:', error);
-    res.status(500).json({ success: false, message: 'Server Error', error: error.message });
+    await restoreStock(reserved).catch((err) =>
+      logger.error(`Could not restore stock after a failed order: ${err.message}`));
+    return serverError(res, 'creating order', error);
   }
 };
 
 exports.getUserOrders = async (req, res) => {
   try {
-    const userId = req.user.id;
-    const orders = await Order.find({ buyer: userId }).populate('items.product');
-
-    if (!orders) {
-      return res.status(404).json({ message: 'No orders found for this user' });
-    }
-
-    res.status(200).json({
-      success: true,
-      orders
-    });
+    const orders = await Order.find({ buyer: req.user.id }).populate('items.product');
+    res.status(200).json({ success: true, orders });
   } catch (error) {
-    logger.error(`Error fetching user orders: ${error.message}`);
-    res.status(500).json({ success: false, message: 'Server Error', error: error.message });
-  }
-}
-
-exports.getOrderById = async (req, res) => {
-  try {
-    const orderId = req.params.id;
-    const order = await Order.findById(orderId).populate('items.product');
-
-    if (!order) {
-      return res.status(404).json({ success: false, message: 'Order not found' });
-    }
-
-    // verifyOrderAccess middleware already checks for permission, 
-    // but double checking here doesn't hurt if middleware logic changes
-    if (req.user.role !== 'admin' && order.buyer.toString() !== req.user.id) {
-      return res.status(403).json({ success: false, message: 'Unauthorized access to order' });
-    }
-
-    res.status(200).json({ success: true, order });
-  } catch (error) {
-    logger.error(`Error fetching order by ID: ${error.message}`);
-    res.status(500).json({ success: false, message: 'Server Error', error: error.message });
+    return serverError(res, 'fetching user orders', error);
   }
 };
+
+// verifyOrderAccess has already checked that this is the buyer or an admin
+exports.getOrderById = async (req, res) => {
+  try {
+    const order = await req.order.populate('items.product');
+    res.status(200).json({ success: true, order });
+  } catch (error) {
+    return serverError(res, 'fetching order by ID', error);
+  }
+};
+
+/**
+ * Move an order from its current status to a new one.
+ * The status is part of the query, so of several simultaneous requests only one
+ * succeeds and stock is restored once. Returns null if the order had already changed.
+ */
+const changeStatus = async (order, status) => {
+  const changes = { status };
+  if (status === 'paid') changes['paymentInfo.status'] = 'paid';
+
+  const updated = await Order.findOneAndUpdate(
+    { _id: order._id, status: order.status },
+    { $set: changes },
+    { returnDocument: 'after' }
+  );
+  if (updated && status === 'cancelled') await restoreStock(updated.items);
+  return updated;
+};
+
+const sendStatusResult = (res, order, message) =>
+  order
+    ? res.status(200).json({ success: true, message, order })
+    : res.status(409).json({ success: false, message: 'This order was just changed. Refresh and try again.' });
 
 exports.cancelOrder = async (req, res) => {
   try {
-    const orderId = req.params.id;
-    const userId = req.user.id;
-
-    // Check if order exists
-    const order = await Order.findById(orderId);
-    if (!order) {
-      return res.status(404).json({ success: false, message: 'Order not found' });
-    }
-
-    // Check if the order belongs to the user
-    if (order.buyer.toString() !== userId) {
-      return res.status(403).json({
-        success: false,
-        message: 'Unauthorized. You can only cancel your own orders'
-      });
-    }
-
-    // Check if the order can be canceled
-    const allowedStatusForCancellation = ['pending', 'processing', 'confirmed'];
-    if (!allowedStatusForCancellation.includes(order.status)) {
-      return res.status(400).json({
-        success: false,
-        message: `Order cannot be canceled because it is already in ${order.status} status`
-      });
-    }
-
-    // Restore stock for each item
-    for (const item of order.items) {
-      await Product.findByIdAndUpdate(
-        item.product,
-        { $inc: { stock: item.quantity } }
-      );
-    }
-
-    // Update order status to cancelled
-    order.status = 'cancelled';
-    await order.save();
-
-    // Return success response
-    res.status(200).json({
-      success: true,
-      message: 'Order cancelled successfully',
-      order
-    });
-
+    const order = await changeStatus(req.order, 'cancelled');
+    return sendStatusResult(res, order, 'Order cancelled successfully');
   } catch (error) {
-    logger.error(`Error canceling order: ${error.message}`);
-    res.status(500).json({ success: false, message: 'Server Error', error: error.message });
+    return serverError(res, 'canceling order', error);
   }
 };
 
-
+// validateOrderStatusUpdate has already checked that this change is allowed
 exports.updateOrderStatus = async (req, res) => {
-
-}
+  try {
+    const order = await changeStatus(req.order, req.body.status);
+    if (order) logger.success(`Order ${order._id} set to ${order.status} by admin ${req.user.id}`);
+    return sendStatusResult(res, order, 'Order status updated successfully');
+  } catch (error) {
+    return serverError(res, 'updating order status', error);
+  }
+};
 
 exports.deleteOrder = async (req, res) => {
   try {
-    const orderId = req.params.id;
-    const userId = req.user.id;
-
-    const order = await Order.findById(orderId);
-    if (!order) {
-      return res.status(404).json({ success: false, message: 'Order not found' });
-    }
-
     // Ensure only the buyer can delete their order
-    if (order.buyer.toString() !== userId) {
+    if (req.order.buyer.toString() !== req.user.id) {
       return res.status(403).json({ success: false, message: 'Unauthorized. You can only delete your own orders.' });
     }
 
-    // If order is NOT cancelled, restore stock before deleting
-    // This handles cases where user deletes a 'pending' order directly without cancelling first
-    if (order.status !== 'cancelled') {
-      for (const item of order.items) {
-        await Product.findByIdAndUpdate(
-          item.product,
-          { $inc: { stock: item.quantity } }
-        );
-      }
+    // Paid and shipped orders are still in progress, so their record has to stay
+    const order = await Order.findOneAndDelete({
+      _id: req.order._id,
+      status: { $in: ['pending', 'cancelled', 'delivered'] }
+    });
+    if (!order) {
+      return res.status(409).json({
+        success: false,
+        message: 'Orders that are paid or shipped cannot be deleted.'
+      });
     }
 
-    await Order.findByIdAndDelete(orderId);
+    // Only a pending order still holds stock that was never sent out
+    if (order.status === 'pending') await restoreStock(order.items);
 
     return res.status(200).json({ success: true, message: 'Order deleted successfully' });
   } catch (error) {
-    logger.error(`Error deleting order: ${error.message}`);
-    return res.status(500).json({ success: false, message: 'Server Error', error: error.message });
+    return serverError(res, 'deleting order', error);
   }
 };
-
