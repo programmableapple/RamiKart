@@ -4,7 +4,8 @@ services:
     container_name: marketplace_mongo
     restart: always
     ports:
-      - "27017:27017"
+      # 127.0.0.1 keeps the database reachable from this computer only.
+      - "127.0.0.1:27017:27017"
     volumes:
       - mongo_data:/data/db
 
